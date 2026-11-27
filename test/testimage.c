@@ -685,6 +685,233 @@ DumpPixels(const char *filename, SDL_Surface *surface)
     }
 }
 
+#if defined(LOAD_BMP)
+
+typedef struct
+{
+    int w;
+    int h;
+} IconSize;
+
+/* Return the image with the given dimensions from an icon's size list, or
+ * NULL if it isn't there. The surfaces stay owned by the icon.
+ */
+static SDL_Surface *
+GetIconImage(SDL_Surface *icon, int w, int h)
+{
+    SDL_Surface **images;
+    SDL_Surface *image = NULL;
+    int count = 0;
+    int i;
+
+    images = SDL_GetSurfaceImages(icon, &count);
+    if (images == NULL) {
+        return NULL;
+    }
+    for (i = 0; i < count; ++i) {
+        if (images[i]->w == w && images[i]->h == h) {
+            image = images[i];
+            break;
+        }
+    }
+    SDL_free(images);
+    return image;
+}
+
+/* Check that an icon exposes every expected size exactly once, and nothing else. */
+static void
+CheckIconSizeList(SDL_Surface *icon, const IconSize *sizes, int num_sizes, const char *name)
+{
+    SDL_Surface **images;
+    int num_images = 0;
+    int i, j;
+
+    images = SDL_GetSurfaceImages(icon, &num_images);
+    if (!SDLTest_AssertCheck(images != NULL,
+                             "%s: getting the image list should succeed (%s)",
+                             name, SDL_GetError())) {
+        return;
+    }
+
+    SDLTest_AssertCheck(images[0] == icon,
+                        "%s: the loaded surface should be the first image",
+                        name);
+    SDLTest_AssertCheck(num_images == num_sizes,
+                        "%s: expected %d image(s), got %d",
+                        name, num_sizes, num_images);
+    SDLTest_AssertCheck(SDL_SurfaceHasAlternateImages(icon) == (num_sizes > 1),
+                        "%s: alternate images should be present exactly when there is more than one image",
+                        name);
+
+    for (i = 0; i < num_sizes; ++i) {
+        int found = 0;
+
+        for (j = 0; j < num_images; ++j) {
+            if (images[j]->w == sizes[i].w && images[j]->h == sizes[i].h) {
+                ++found;
+            }
+        }
+        SDLTest_AssertCheck(found == 1,
+                            "%s: expected exactly one %dx%d image, found %d",
+                            name, sizes[i].w, sizes[i].h, found);
+    }
+
+    for (j = 0; j < num_images; ++j) {
+        bool expected = false;
+
+        for (i = 0; i < num_sizes; ++i) {
+            if (images[j]->w == sizes[i].w && images[j]->h == sizes[i].h) {
+                expected = true;
+            }
+        }
+        SDLTest_AssertCheck(expected,
+                            "%s: unexpected %dx%d image",
+                            name, images[j]->w, images[j]->h);
+    }
+
+    SDL_free(images);
+}
+
+static void
+CheckIconPixel(SDL_Surface *image, int x, int y,
+               Uint8 r, Uint8 g, Uint8 b, Uint8 a,
+               const char *name)
+{
+    Uint8 actual_r = 0, actual_g = 0, actual_b = 0, actual_a = 0;
+
+    if (!SDLTest_AssertCheck(image != NULL,
+                             "%s: an image is available to read pixel %d,%d",
+                             name, x, y)) {
+        return;
+    }
+    if (!SDLTest_AssertCheck(SDL_ReadSurfacePixel(image, x, y, &actual_r, &actual_g, &actual_b, &actual_a),
+                             "%s: reading pixel %d,%d of the %dx%d image should succeed (%s)",
+                             name, x, y, image->w, image->h, SDL_GetError())) {
+        return;
+    }
+    SDLTest_AssertCheck(actual_r == r && actual_g == g && actual_b == b && actual_a == a,
+                        "%s: pixel %d,%d of the %dx%d image should be rgba(%u,%u,%u,%u), got rgba(%u,%u,%u,%u)",
+                        name, x, y, image->w, image->h,
+                        r, g, b, a, actual_r, actual_g, actual_b, actual_a);
+}
+
+/* Compare two same-size images, alpha included, so that the transparency of
+ * the edges is part of the comparison.
+ */
+static void
+CompareIconImages(SDL_Surface *image, SDL_Surface *reference, const char *description)
+{
+    int differences = 0;
+    int first_x = 0, first_y = 0;
+    int x, y;
+
+    if (!SDLTest_AssertCheck(image != NULL && reference != NULL,
+                             "%s: both images should exist",
+                             description)) {
+        return;
+    }
+    if (!SDLTest_AssertCheck(image->w == reference->w && image->h == reference->h,
+                             "%s: expected a %dx%d image, got %dx%d",
+                             description, reference->w, reference->h, image->w, image->h)) {
+        return;
+    }
+
+    for (y = 0; y < image->h; ++y) {
+        for (x = 0; x < image->w; ++x) {
+            Uint8 r = 0, g = 0, b = 0, a = 0;
+            Uint8 expected_r = 0, expected_g = 0, expected_b = 0, expected_a = 0;
+
+            if (!SDL_ReadSurfacePixel(image, x, y, &r, &g, &b, &a) ||
+                !SDL_ReadSurfacePixel(reference, x, y, &expected_r, &expected_g, &expected_b, &expected_a)) {
+                SDLTest_LogError("%s: reading pixel %d,%d failed (%s)", description, x, y, SDL_GetError());
+                ++differences;
+                continue;
+            }
+            if (r != expected_r || g != expected_g || b != expected_b || a != expected_a) {
+                if (differences == 0) {
+                    first_x = x;
+                    first_y = y;
+                }
+                ++differences;
+            }
+        }
+    }
+
+    SDLTest_AssertCheck(differences == 0,
+                        "%s: the %dx%d images should match, %d pixel(s) differ, first at %d,%d",
+                        description, image->w, image->h, differences, first_x, first_y);
+}
+
+/* The artwork each embedded image carries. Only the image actually decodable
+ * at each size can match this.
+ */
+static void
+CheckIconArtwork(SDL_Surface *icon, const char *name)
+{
+    SDL_Surface *image;
+
+    image = GetIconImage(icon, 16, 16);
+    if (SDLTest_AssertCheck(image != NULL, "%s: the 16x16 image should be present", name)) {
+        CheckIconPixel(image, 0, 0, 0, 0, 0, 0, name);
+        CheckIconPixel(image, 15, 15, 0, 0, 0, 0, name);
+        CheckIconPixel(image, 8, 8, 255, 0, 0, 255, name);
+    }
+
+    image = GetIconImage(icon, 32, 32);
+    if (SDLTest_AssertCheck(image != NULL, "%s: the 32x32 image should be present", name)) {
+        /* The border is transparent through the AND mask even though the
+         * bitmap itself is opaque. */
+        CheckIconPixel(image, 0, 0, 0, 0, 0, 0, name);
+        /* The alpha channel of the bitmap is honoured where the mask is clear. */
+        CheckIconPixel(image, 3, 3, 0, 255, 0, 0, name);
+        CheckIconPixel(image, 4, 4, 0, 255, 0, 128, name);
+        CheckIconPixel(image, 16, 16, 0, 255, 0, 255, name);
+    }
+
+    image = GetIconImage(icon, 48, 48);
+    if (SDLTest_AssertCheck(image != NULL, "%s: the 48x48 image should be present", name)) {
+        CheckIconPixel(image, 0, 0, 0, 0, 0, 0, name);
+        CheckIconPixel(image, 47, 0, 0, 0, 0, 0, name);
+        CheckIconPixel(image, 24, 24, 0, 0, 255, 255, name);
+    }
+}
+
+static SDL_Surface *
+LoadIconTestFile(const char *file)
+{
+    char *filename;
+    SDL_IOStream *src;
+    SDL_Surface *surface;
+
+    filename = GetTestFilename(TEST_FILE_DIST, file);
+    if (!SDLTest_AssertCheck(filename != NULL,
+                             "Building filename for %s should succeed (%s)",
+                             file, SDL_GetError())) {
+        return NULL;
+    }
+
+    src = SDL_IOFromFile(filename, "rb");
+    if (!SDLTest_AssertCheck(src != NULL,
+                             "Opening %s should succeed (%s)",
+                             filename, SDL_GetError())) {
+        SDL_free(filename);
+        return NULL;
+    }
+
+    SDL_ClearError();
+    SDLTest_AssertPass("About to call IMG_LoadICO_IO(\"%s\")", filename);
+    surface = IMG_LoadICO_IO(src);
+    SDLTest_AssertCheck(surface != NULL,
+                        "Loading %s should succeed (%s)",
+                        filename, SDL_GetError());
+
+    SDL_CloseIO(src);
+    SDL_free(filename);
+    return surface;
+}
+
+#endif /* LOAD_BMP */
+
 static void
 FormatLoadTest(const Format *format,
                LoadMode mode)
@@ -1043,12 +1270,397 @@ TestFormats(void *arg)
     return TEST_COMPLETED;
 }
 
+#if defined(LOAD_BMP)
+
+static const IconSize multiSizes[] = {
+    { 16, 16 },
+    { 32, 32 },
+    { 48, 48 },
+};
+
+/* Every embedded image that can actually be decoded should be handed to the
+ * caller as part of one load, best version per size.
+ */
+static void
+TestIconSizeList(void)
+{
+    SDL_Surface *icon = LoadIconTestFile("icon-multi.ico");
+    SDL_Surface *generic = NULL;
+    char *filename;
+    int i, j;
+
+    if (icon == NULL) {
+        return;
+    }
+
+    CheckIconSizeList(icon, multiSizes, SDL_arraysize(multiSizes), "icon-multi.ico");
+    CheckIconArtwork(icon, "icon-multi.ico");
+
+    /* The duplicate 16x16 entry is a checkerboard; only the 4bpp copy, which
+     * carries the red interior, should have survived. */
+    CheckIconPixel(GetIconImage(icon, 16, 16), 1, 1, 255, 0, 0, 255, "icon-multi.ico");
+    CheckIconPixel(GetIconImage(icon, 16, 16), 2, 2, 255, 0, 0, 255, "icon-multi.ico");
+
+    /* The same image must not be returned for two different sizes. */
+    for (i = 0; i < (int)SDL_arraysize(multiSizes); ++i) {
+        SDL_Surface *image = GetIconImage(icon, multiSizes[i].w, multiSizes[i].h);
+        int shared = 0;
+
+        for (j = 0; j < (int)SDL_arraysize(multiSizes); ++j) {
+            if (j != i && image != NULL && GetIconImage(icon, multiSizes[j].w, multiSizes[j].h) == image) {
+                ++shared;
+            }
+        }
+        SDLTest_AssertCheck(shared == 0,
+                            "icon-multi.ico: the %dx%d image should not also stand in for another size",
+                            multiSizes[i].w, multiSizes[i].h);
+    }
+
+    /* The same set has to come out of the generic loader, since that is what a
+     * caller caching one load will use. */
+    filename = GetTestFilename(TEST_FILE_DIST, "icon-multi.ico");
+    if (SDLTest_AssertCheck(filename != NULL,
+                            "Building filename for the generic load should succeed (%s)",
+                            SDL_GetError())) {
+        SDLTest_AssertPass("About to call IMG_Load(\"%s\")", filename);
+        generic = IMG_Load(filename);
+        if (SDLTest_AssertCheck(generic != NULL,
+                                "Loading %s through IMG_Load should succeed (%s)",
+                                filename, SDL_GetError())) {
+            CheckIconSizeList(generic, multiSizes, SDL_arraysize(multiSizes), "icon-multi.ico via IMG_Load");
+
+            for (i = 0; i < (int)SDL_arraysize(multiSizes); ++i) {
+                char description[64];
+
+                SDL_snprintf(description, sizeof(description),
+                             "icon-multi.ico via IMG_Load vs IMG_LoadICO_IO at %dx%d",
+                             multiSizes[i].w, multiSizes[i].h);
+                CompareIconImages(GetIconImage(generic, multiSizes[i].w, multiSizes[i].h),
+                                  GetIconImage(icon, multiSizes[i].w, multiSizes[i].h),
+                                  description);
+            }
+            SDL_DestroySurface(generic);
+        }
+        SDL_free(filename);
+    }
+
+    SDL_DestroySurface(icon);
+}
+
+/* Moving the same icon around in the package, or reordering the candidates in
+ * its directory, must not change which artwork is delivered for a size, and
+ * the edge transparency must match as well.
+ */
+static void
+TestIconOrdering(void)
+{
+    SDL_Surface *multi = LoadIconTestFile("icon-multi.ico");
+    SDL_Surface *reordered = LoadIconTestFile("icon-reordered.ico");
+    SDL_Surface *relocated = NULL;
+    char *filename;
+    void *data = NULL;
+    size_t size = 0;
+    const size_t prefix = 37;
+    Uint8 *buffer = NULL;
+    SDL_IOStream *src = NULL;
+    int i;
+
+    if (multi == NULL || reordered == NULL) {
+        SDL_DestroySurface(multi);
+        SDL_DestroySurface(reordered);
+        return;
+    }
+
+    CheckIconSizeList(reordered, multiSizes, SDL_arraysize(multiSizes), "icon-reordered.ico");
+
+    for (i = 0; i < (int)SDL_arraysize(multiSizes); ++i) {
+        SDL_Surface *image = GetIconImage(multi, multiSizes[i].w, multiSizes[i].h);
+        SDL_Surface *reordered_image = GetIconImage(reordered, multiSizes[i].w, multiSizes[i].h);
+        char description[64];
+
+        SDL_snprintf(description, sizeof(description),
+                     "icon-reordered.ico vs icon-multi.ico at %dx%d",
+                     multiSizes[i].w, multiSizes[i].h);
+        CompareIconImages(reordered_image, image, description);
+    }
+
+    /* The reordering also moves the payloads in the stream, so the alpha at
+     * the edges of the PNG-free sizes still has to come out the same. */
+    CheckIconArtwork(reordered, "icon-reordered.ico");
+
+    /* Now put the same icon at a different place in a stream, the way it
+     * would sit somewhere inside a package. */
+    filename = GetTestFilename(TEST_FILE_DIST, "icon-multi.ico");
+    if (SDLTest_AssertCheck(filename != NULL,
+                            "Building filename for the relocated icon should succeed (%s)",
+                            SDL_GetError())) {
+        data = SDL_LoadFile(filename, &size);
+        SDLTest_AssertCheck(data != NULL,
+                            "Loading %s for the relocation should succeed (%s)",
+                            filename, SDL_GetError());
+        SDL_free(filename);
+    }
+
+    if (data != NULL) {
+        buffer = (Uint8 *)SDL_malloc(prefix + size);
+        if (SDLTest_AssertCheck(buffer != NULL,
+                                "Allocating the relocation buffer should succeed (%s)",
+                                SDL_GetError())) {
+            SDL_memset(buffer, 0x5a, prefix);
+            SDL_memcpy(buffer + prefix, data, size);
+
+            src = SDL_IOFromConstMem(buffer, prefix + size);
+            if (SDLTest_AssertCheck(src != NULL,
+                                    "Creating the relocation stream should succeed (%s)",
+                                    SDL_GetError()) &&
+                SDLTest_AssertCheck(SDL_SeekIO(src, (Sint64)prefix, SDL_IO_SEEK_SET) >= 0,
+                                    "Seeking to the relocated icon should succeed (%s)",
+                                    SDL_GetError())) {
+                relocated = IMG_LoadICO_IO(src);
+                SDLTest_AssertCheck(relocated != NULL,
+                                    "Loading the relocated icon should succeed (%s)",
+                                    SDL_GetError());
+            }
+
+            if (relocated != NULL) {
+                CheckIconSizeList(relocated, multiSizes, SDL_arraysize(multiSizes), "relocated icon");
+
+                for (i = 0; i < (int)SDL_arraysize(multiSizes); ++i) {
+                    char description[64];
+
+                    SDL_snprintf(description, sizeof(description),
+                                 "relocated icon vs icon-multi.ico at %dx%d",
+                                 multiSizes[i].w, multiSizes[i].h);
+                    CompareIconImages(GetIconImage(relocated, multiSizes[i].w, multiSizes[i].h),
+                                      GetIconImage(multi, multiSizes[i].w, multiSizes[i].h),
+                                      description);
+                }
+                SDL_DestroySurface(relocated);
+            }
+            SDL_CloseIO(src);
+        }
+    }
+
+    SDL_free(buffer);
+    SDL_free(data);
+    SDL_DestroySurface(multi);
+    SDL_DestroySurface(reordered);
+}
+
+#if (USING_IMAGEIO && defined(PNG_USES_IMAGEIO)) || defined(SDL_IMAGE_USE_WIC_BACKEND) || defined(LOAD_PNG)
+/* An embedded PNG follows the PNG compositing rules, an embedded bitmap keeps
+ * its AND mask, and both can live in the same icon.
+ */
+static void
+TestIconEmbeddedPNG(void)
+{
+    static const IconSize sizes[] = {
+        { 16, 16 },
+        { 64, 64 },
+    };
+    SDL_Surface *icon = LoadIconTestFile("icon-png.ico");
+    SDL_Surface *image;
+
+    if (icon == NULL) {
+        return;
+    }
+
+    CheckIconSizeList(icon, sizes, SDL_arraysize(sizes), "icon-png.ico");
+
+    image = GetIconImage(icon, 16, 16);
+    if (SDLTest_AssertCheck(image != NULL, "icon-png.ico: the 16x16 bitmap image should be present")) {
+        /* Transparent through the AND mask, even though the bitmap is opaque. */
+        CheckIconPixel(image, 0, 0, 0, 0, 0, 0, "icon-png.ico");
+        CheckIconPixel(image, 8, 8, 255, 0, 0, 255, "icon-png.ico");
+    }
+
+    image = GetIconImage(icon, 64, 64);
+    if (SDLTest_AssertCheck(image != NULL, "icon-png.ico: the 64x64 PNG image should be present")) {
+        /* The PNG carries its own alpha, with no AND mask involved. */
+        CheckIconPixel(image, 0, 0, 0, 0, 0, 0, "icon-png.ico");
+        CheckIconPixel(image, 3, 3, 0, 255, 255, 0, "icon-png.ico");
+        CheckIconPixel(image, 4, 4, 0, 255, 255, 128, "icon-png.ico");
+        CheckIconPixel(image, 32, 32, 0, 255, 255, 255, "icon-png.ico");
+    }
+
+    SDL_DestroySurface(icon);
+}
+#endif /* PNG loading available */
+
+/* Unrecognised directory entries are passed over in favour of valid
+ * candidates, and every delivered image is sized by what it actually decodes
+ * to rather than by what the directory claims.
+ */
+static void
+TestIconInvalidEntries(void)
+{
+    static const IconSize sizes[] = {
+        { 16, 16 },
+        { 24, 24 },
+    };
+    SDL_Surface *icon = LoadIconTestFile("icon-invalid.ico");
+    SDL_Surface *image;
+
+    if (icon == NULL) {
+        return;
+    }
+
+    CheckIconSizeList(icon, sizes, SDL_arraysize(sizes), "icon-invalid.ico");
+
+    image = GetIconImage(icon, 16, 16);
+    if (SDLTest_AssertCheck(image != NULL,
+                            "icon-invalid.ico: the 16x16 image should be present even though its directory entry claims 32x32")) {
+        CheckIconPixel(image, 0, 0, 255, 0, 0, 255, "icon-invalid.ico");
+        CheckIconPixel(image, 8, 8, 255, 0, 0, 255, "icon-invalid.ico");
+    }
+
+    image = GetIconImage(icon, 24, 24);
+    if (SDLTest_AssertCheck(image != NULL,
+                            "icon-invalid.ico: the 24x24 image should be present even though its directory entry claims 256x256")) {
+        CheckIconPixel(image, 0, 0, 0, 0, 0, 0, "icon-invalid.ico");
+        CheckIconPixel(image, 12, 12, 128, 0, 128, 255, "icon-invalid.ico");
+    }
+
+    SDL_DestroySurface(icon);
+}
+
+/* A load that gets as far as restoring pixels and then fails must throw the
+ * whole result away and rewind the borrowed stream to where this icon began.
+ * An icon loaded earlier stays usable on its own terms.
+ */
+static void
+TestIconFailedRestore(void)
+{
+    SDL_Surface *good = LoadIconTestFile("icon-multi.ico");
+    char *filename;
+    void *truncated = NULL;
+    size_t truncated_size = 0;
+    Uint8 *buffer;
+    const size_t prefix = 16;
+    SDL_IOStream *src = NULL;
+    SDL_Surface *surface = NULL;
+    SDL_Surface **images;
+    int count = 0;
+    size_t i;
+
+    if (good == NULL) {
+        return;
+    }
+
+    filename = GetTestFilename(TEST_FILE_DIST, "icon-truncated.ico");
+    if (!SDLTest_AssertCheck(filename != NULL,
+                             "Building filename for the truncated icon should succeed (%s)",
+                             SDL_GetError())) {
+        SDL_DestroySurface(good);
+        return;
+    }
+    truncated = SDL_LoadFile(filename, &truncated_size);
+    SDLTest_AssertCheck(truncated != NULL,
+                        "Loading %s should succeed (%s)",
+                        filename, SDL_GetError());
+    SDL_free(filename);
+    if (truncated == NULL) {
+        SDL_DestroySurface(good);
+        return;
+    }
+
+    /* Put the icon some way into the stream, so that the rewind has to go to
+     * the icon's own start and not to the start of the stream. */
+    buffer = (Uint8 *)SDL_malloc(prefix + truncated_size);
+    if (!SDLTest_AssertCheck(buffer != NULL, "Allocating the stream buffer should succeed (%s)", SDL_GetError())) {
+        SDL_free(truncated);
+        SDL_DestroySurface(good);
+        return;
+    }
+    SDL_memset(buffer, 0x7f, prefix);
+    SDL_memcpy(buffer + prefix, truncated, truncated_size);
+    SDL_free(truncated);
+
+    src = SDL_IOFromConstMem(buffer, prefix + truncated_size);
+    if (SDLTest_AssertCheck(src != NULL,
+                            "Creating the stream should succeed (%s)",
+                            SDL_GetError()) &&
+        SDLTest_AssertCheck(SDL_SeekIO(src, (Sint64)prefix, SDL_IO_SEEK_SET) >= 0,
+                            "Seeking to the icon start should succeed (%s)",
+                            SDL_GetError())) {
+        Sint64 position;
+
+        SDL_ClearError();
+        SDLTest_AssertPass("About to call IMG_LoadICO_IO() on an icon whose second image cannot be restored");
+        surface = IMG_LoadICO_IO(src);
+
+        SDLTest_AssertCheck(surface == NULL,
+                            "Loading an icon whose selected image cannot be restored should fail");
+        SDL_DestroySurface(surface);
+
+        position = SDL_TellIO(src);
+        SDLTest_AssertCheck(position == (Sint64)prefix,
+                            "The stream should be back at the icon start (%" SDL_PRIs64 "), got %" SDL_PRIs64,
+                            (Sint64)prefix, position);
+
+        /* The failed load must not have disturbed the icon loaded before it. */
+        CheckIconSizeList(good, multiSizes, SDL_arraysize(multiSizes), "icon loaded before the failure");
+        CheckIconArtwork(good, "icon loaded before the failure");
+
+        images = SDL_GetSurfaceImages(good, &count);
+        if (SDLTest_AssertCheck(images != NULL,
+                                "The earlier icon should still hand out its image list (%s)",
+                                SDL_GetError())) {
+            for (i = 0; i < (size_t)count; ++i) {
+                SDLTest_AssertCheck(images[i] != NULL,
+                                    "The earlier icon should not have gained a NULL image");
+            }
+            SDL_free(images);
+        }
+    }
+
+    SDL_CloseIO(src);
+    SDL_free(buffer);
+    SDL_DestroySurface(good);
+}
+
+static int SDLCALL
+TestIcons(void *arg)
+{
+    (void)arg;
+
+    SDLTest_Log("Testing multi-resolution ICO loading");
+
+    TestIconSizeList();
+    TestIconOrdering();
+#if (USING_IMAGEIO && defined(PNG_USES_IMAGEIO)) || defined(SDL_IMAGE_USE_WIC_BACKEND) || defined(LOAD_PNG)
+    TestIconEmbeddedPNG();
+#endif
+    TestIconInvalidEntries();
+    TestIconFailedRestore();
+
+    return TEST_COMPLETED;
+}
+
+#else
+
+static int SDLCALL
+TestIcons(void *arg)
+{
+    (void)arg;
+
+    SDLTest_Log("SKIP: ICO loading is not supported");
+    return TEST_SKIPPED;
+}
+
+#endif /* LOAD_BMP */
+
 static const SDLTest_TestCaseReference formatsTestCase = {
     TestFormats, "Images", "Load and save various image formats", TEST_ENABLED
 };
 
+static const SDLTest_TestCaseReference iconsTestCase = {
+    TestIcons, "Icons", "Load a multi-resolution ICO as one set of images", TEST_ENABLED
+};
+
 static const SDLTest_TestCaseReference *testCases[] =  {
     &formatsTestCase,
+    &iconsTestCase,
     NULL
 };
 static SDLTest_TestSuiteReference testSuite = {

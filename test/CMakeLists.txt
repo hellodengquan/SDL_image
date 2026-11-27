@@ -5,6 +5,11 @@ enable_testing()
 set(CMAKE_POSITION_INDEPENDENT_CODE OFF)
 
 set(RESOURCE_FILES
+    icon-invalid.ico
+    icon-multi.ico
+    icon-png.ico
+    icon-reordered.ico
+    icon-truncated.ico
     palette.bmp
     palette.gif
     rgbrgb.ani
