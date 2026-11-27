@@ -464,6 +464,14 @@ static bool LIBPNG_LoadPNG_IO_Internal(SDL_IOStream *src, struct png_load_vars *
                 return false;
             }
 
+            /* The PLTE chunk may contain fewer entries than the surface's
+             * index capacity (e.g. a partial tRNS table). Size the palette to
+             * what the file actually carries so each entry reflects the file's
+             * own colour instead of padding the remainder with unused data. */
+            if (vars->num_palette < palette->ncolors) {
+                palette->ncolors = vars->num_palette;
+            }
+
             for (int i = 0; i < palette->ncolors; i++) {
                 palette->colors[i].r = vars->png_palette[i].red;
                 palette->colors[i].g = vars->png_palette[i].green;
@@ -595,9 +603,89 @@ struct png_save_vars
     int bit_depth; // default to 8
 };
 
+/* Expand an indexed surface whose pixels are packed into sub-byte entries
+ * (1/2/4-bit) into an 8-bit indexed surface. The PNG writer always emits an
+ * 8-bit palette image, so the original palette - including per-entry alpha
+ * from a partial tRNS chunk - is shared unchanged and every packed index is
+ * widened to a full byte, keeping each index's colour and opacity intact. */
+static SDL_Surface *ExpandIndexedSurfaceTo8Bit(SDL_Surface *surface)
+{
+    const SDL_PixelFormatDetails *details = SDL_GetPixelFormatDetails(surface->format);
+    SDL_Palette *palette = SDL_GetSurfacePalette(surface);
+    const int bits_per_pixel = details->bits_per_pixel;
+    const int entries_per_byte = 8 / bits_per_pixel;
+    const int index_mask = (1 << bits_per_pixel) - 1;
+    const bool msb = (surface->format == SDL_PIXELFORMAT_INDEX1MSB ||
+                      surface->format == SDL_PIXELFORMAT_INDEX2MSB ||
+                      surface->format == SDL_PIXELFORMAT_INDEX4MSB);
+
+    SDL_Surface *expanded = SDL_CreateSurface(surface->w, surface->h, SDL_PIXELFORMAT_INDEX8);
+    if (!expanded) {
+        return NULL;
+    }
+
+    /* The surface keeps its own reference, so the palette stays valid even if
+     * the caller's copy is released. */
+    if (palette && !SDL_SetSurfacePalette(expanded, palette)) {
+        SDL_DestroySurface(expanded);
+        return NULL;
+    }
+
+    for (int y = 0; y < surface->h; y++) {
+        const Uint8 *src_row = (const Uint8 *)surface->pixels + (size_t)y * surface->pitch;
+        Uint8 *dst_row = (Uint8 *)expanded->pixels + (size_t)y * expanded->pitch;
+        for (int x = 0; x < surface->w; x++) {
+            const int slot = x / entries_per_byte;
+            const int position = x % entries_per_byte;
+            const int shift = msb ? (entries_per_byte - 1 - position) * bits_per_pixel
+                                  : position * bits_per_pixel;
+            dst_row[x] = (Uint8)((src_row[slot] >> shift) & index_mask);
+        }
+    }
+
+    /* Blend mode is not copied by surface creation, but it records whether the
+     * palette carries transparency, so carry it over for the caller. */
+    SDL_BlendMode blend_mode;
+    if (SDL_GetSurfaceBlendMode(surface, &blend_mode)) {
+        SDL_SetSurfaceBlendMode(expanded, blend_mode);
+    }
+
+    return expanded;
+}
+
+/* Build the tRNS table for a paletted image from its palette alpha values.
+ * The PNG tRNS chunk only needs to run up to the last non-opaque entry; any
+ * later palette entry is implicitly fully opaque. Returning 0 means the image
+ * has no palette transparency at all and no tRNS chunk should be written. */
+static int BuildPaletteTransparencyTable(const SDL_Palette *palette, Uint8 *trans_table, int max_entries)
+{
+    int last_transparent = -1;
+
+    for (int i = 0; i < palette->ncolors && i < max_entries; i++) {
+        trans_table[i] = palette->colors[i].a;
+        if (palette->colors[i].a != 255) {
+            last_transparent = i;
+        }
+    }
+
+    return last_transparent + 1;
+}
+
 static bool LIBPNG_SavePNG_IO_Internal(struct png_save_vars *vars, SDL_Surface *surface, SDL_IOStream *dst)
 {
-    vars->source_surface_for_save = surface;
+    /* The PNG writer only emits 8-bit palette samples. Widen any 1/2/4-bit
+     * indexed surface up front so its packed indices and palette alpha remain
+     * faithful instead of being fed byte-sized indices to a small palette. */
+    if (surface->format != SDL_PIXELFORMAT_INDEX8 && SDL_ISPIXELFORMAT_INDEXED(surface->format)) {
+        vars->source_surface_for_save = ExpandIndexedSurfaceTo8Bit(surface);
+        if (!vars->source_surface_for_save) {
+            vars->error = SDL_GetError();
+            return false;
+        }
+        surface = vars->source_surface_for_save;
+    } else {
+        vars->source_surface_for_save = surface;
+    }
 
     vars->png_ptr = lib.png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
     if (vars->png_ptr == NULL) {
@@ -625,30 +713,23 @@ static bool LIBPNG_SavePNG_IO_Internal(struct png_save_vars *vars, SDL_Surface *
     vars->palette = SDL_GetSurfacePalette(surface);
     if (vars->palette) {
         const int ncolors = vars->palette->ncolors;
-        int i;
-        int last_transparent = -1;
 
         vars->color_ptr = (png_colorp)SDL_malloc(sizeof(png_color) * ncolors);
         if (vars->color_ptr == NULL) {
             vars->error = "Couldn't allocate palette for PNG file";
             return false;
         }
-        for (i = 0; i < ncolors; i++) {
+        for (int i = 0; i < ncolors; i++) {
             vars->color_ptr[i].red = vars->palette->colors[i].r;
             vars->color_ptr[i].green = vars->palette->colors[i].g;
             vars->color_ptr[i].blue = vars->palette->colors[i].b;
-            if (vars->palette->colors[i].a != 255) {
-                last_transparent = i;
-            }
         }
         lib.png_set_PLTE(vars->png_ptr, vars->info_ptr, vars->color_ptr, ncolors);
         vars->png_color_type = PNG_COLOR_TYPE_PALETTE;
 
-        if (last_transparent >= 0) {
-            for (i = 0; i <= last_transparent; ++i) {
-                vars->transparent_table[i] = vars->palette->colors[i].a;
-            }
-            lib.png_set_tRNS(vars->png_ptr, vars->info_ptr, vars->transparent_table, last_transparent + 1, NULL);
+        int num_trans = BuildPaletteTransparencyTable(vars->palette, vars->transparent_table, SDL_arraysize(vars->transparent_table));
+        if (num_trans > 0) {
+            lib.png_set_tRNS(vars->png_ptr, vars->info_ptr, vars->transparent_table, num_trans, NULL);
         }
     } else if (surface->format == SDL_PIXELFORMAT_RGB24) {
         vars->png_color_type = PNG_COLOR_TYPE_RGB;
@@ -1685,9 +1766,11 @@ static png_bytep compress_surface_to_png_data(CompressionContext *context, SDL_S
             SDL_SetError("Surface has no palette for paletted PNG compression.");
             goto error;
         }
-        png_byte tRNS_data[1];
-        tRNS_data[0] = 0x00;
-        lib.png_set_tRNS(context->temp_png_ptr, context->temp_info_ptr, tRNS_data, 1, NULL);
+        Uint8 tRNS_data[256];
+        int num_trans = BuildPaletteTransparencyTable(surface_palette, tRNS_data, SDL_arraysize(tRNS_data));
+        if (num_trans > 0) {
+            lib.png_set_tRNS(context->temp_png_ptr, context->temp_info_ptr, tRNS_data, num_trans, NULL);
+        }
     } else if (png_color_type == PNG_COLOR_TYPE_RGBA) {
         if (surface->format != SDL_PIXELFORMAT_RGBA32) {
             SDL_SetError("compress_surface_to_png_data: Expected SDL_PIXELFORMAT_RGBA32 surface for RGBA PNG type.");
@@ -1985,11 +2068,15 @@ static bool SaveAPNGAnimationPushFrame(IMG_AnimationEncoder *encoder, SDL_Surfac
             }
             SDL_free(plte_data);
 
-            // Write tRNS chunk (based on hex dump, first entry transparent)
-            png_byte tRNS_data[1];
-            tRNS_data[0] = 0x00;
-            if (!write_png_chunk(encoder->dst, "tRNS", tRNS_data, 1)) {
-                goto error;
+            // Write the tRNS chunk from the palette's per-entry alpha, so each
+            // index keeps its own opacity rather than forcing only index 0 to
+            // be transparent. No chunk is needed when every entry is opaque.
+            Uint8 tRNS_data[256];
+            int num_trans = BuildPaletteTransparencyTable(encoder->ctx->apng_palette_ptr, tRNS_data, SDL_arraysize(tRNS_data));
+            if (num_trans > 0) {
+                if (!write_png_chunk(encoder->dst, "tRNS", tRNS_data, (png_size_t)num_trans)) {
+                    goto error;
+                }
             }
         }
 
