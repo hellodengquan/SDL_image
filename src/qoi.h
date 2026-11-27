@@ -561,15 +561,28 @@ void *qoi_decode(const void *data, int size, qoi_desc *desc, int channels) {
 		if (run > 0) {
 			run--;
 		}
-		else if (p < chunks_len) {
-			int b1 = bytes[p++];
+		else {
+			int b1;
+
+			/* Make sure a chunk tag is available and that the chunk's
+			payload does not run into the end marker. */
+			if (p >= chunks_len) {
+				goto fail;
+			}
+			b1 = bytes[p++];
 
 			if (b1 == QOI_OP_RGB) {
+				if (chunks_len - p < 3) {
+					goto fail;
+				}
 				px.rgba.r = bytes[p++];
 				px.rgba.g = bytes[p++];
 				px.rgba.b = bytes[p++];
 			}
 			else if (b1 == QOI_OP_RGBA) {
+				if (chunks_len - p < 4) {
+					goto fail;
+				}
 				px.rgba.r = bytes[p++];
 				px.rgba.g = bytes[p++];
 				px.rgba.b = bytes[p++];
@@ -584,14 +597,25 @@ void *qoi_decode(const void *data, int size, qoi_desc *desc, int channels) {
 				px.rgba.b += ( b1       & 0x03) - 2;
 			}
 			else if ((b1 & QOI_MASK_2) == QOI_OP_LUMA) {
-				int b2 = bytes[p++];
-				int vg = (b1 & 0x3f) - 32;
+				int b2;
+				int vg;
+				if (chunks_len - p < 1) {
+					goto fail;
+				}
+				b2 = bytes[p++];
+				vg = (b1 & 0x3f) - 32;
 				px.rgba.r += vg - 8 + ((b2 >> 4) & 0x0f);
 				px.rgba.g += vg;
 				px.rgba.b += vg - 8 +  (b2       & 0x0f);
 			}
 			else if ((b1 & QOI_MASK_2) == QOI_OP_RUN) {
 				run = (b1 & 0x3f);
+				/* The run repeats the current pixel and may span
+				scanlines, but it must not describe more pixels than
+				are left in the image. */
+				if (run > (px_len - px_pos) / channels - 1) {
+					goto fail;
+				}
 			}
 
 			index[QOI_COLOR_HASH(px) % 64] = px;
@@ -600,13 +624,23 @@ void *qoi_decode(const void *data, int size, qoi_desc *desc, int channels) {
 		pixels[px_pos + 0] = px.rgba.r;
 		pixels[px_pos + 1] = px.rgba.g;
 		pixels[px_pos + 2] = px.rgba.b;
-		
+
 		if (channels == 4) {
 			pixels[px_pos + 3] = px.rgba.a;
 		}
 	}
 
+	/* The pixel chunks must cover the image exactly: no missing pixel data
+	and no trailing chunks, followed by the proper end marker. */
+	if (p != chunks_len || memcmp(bytes + p, qoi_padding, sizeof(qoi_padding)) != 0) {
+		goto fail;
+	}
+
 	return pixels;
+
+fail:
+	QOI_FREE(pixels);
+	return NULL;
 }
 
 #ifndef QOI_NO_STDIO
