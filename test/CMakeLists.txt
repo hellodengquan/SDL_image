@@ -138,10 +138,12 @@ add_custom_target(copy-sdl_image-test-resources DEPENDS "${RESOURCE_FILES_BIN_AB
 
 add_sdl_image_test_executable(testimage SOURCES testimage.c RESOURCES)
 add_sdl_image_test_executable(testanimation SOURCES testanimation.c RESOURCES)
+add_sdl_image_test_executable(testgifanimation SOURCES testgifanimation.c)
 
 add_sdl_image_test(testimage COMMAND testimage)
 add_sdl_image_test(testanimation_dummy_metadata COMMAND testanimation)
 add_sdl_image_test(testanimation COMMAND testanimation --no-dummy-metadata)
+add_sdl_image_test(testgifanimation COMMAND testgifanimation)
 
 
 if(SDLIMAGE_TESTS_INSTALL)
