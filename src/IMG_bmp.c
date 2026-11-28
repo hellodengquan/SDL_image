@@ -79,6 +79,7 @@ typedef struct
 typedef struct
 {
     Sint64 offset;
+    Uint32 image_size;
     int width;
     int height;
     int ncolors;
@@ -202,6 +203,12 @@ static bool GetBMPIconInfo(SDL_IOStream *src, int *width, int *height, int *ncol
         return false;
     }
 
+    /* Icon DIBs store the color and mask planes one after the other, so the
+       header height is always twice the visible icon height. A negative value
+       means the rows are stored top-down instead of the usual bottom-up. */
+    if (biHeight < 0) {
+        biHeight = -biHeight;
+    }
     biHeight >>= 1;
 
     if (biBitCount <= 8) {
@@ -218,10 +225,14 @@ static bool GetBMPIconInfo(SDL_IOStream *src, int *width, int *height, int *ncol
     return true;
 }
 
-static SDL_Surface *GetBMPSurface(SDL_IOStream *src)
+static SDL_Surface *GetBMPSurface(SDL_IOStream *src, Uint32 image_size)
 {
     bool was_error = true;
+    bool top_down;
+    bool has_alpha = false;
     int bmpPitch;
+    int maskPitch;
+    int maskPad;
     int i, j, pad;
     SDL_Surface *surface = NULL;
     Uint8 *bits;
@@ -254,6 +265,7 @@ static SDL_Surface *GetBMPSurface(SDL_IOStream *src)
         !SDL_ReadU32LE(src, NULL /* biYPelsPerMeter */) ||
         !SDL_ReadU32LE(src, &biClrUsed) ||
         !SDL_ReadU32LE(src, NULL /* biClrImportant */)) {
+        SDL_SetError("Couldn't read ICO bitmap header");
         return NULL;
     }
 
@@ -291,19 +303,19 @@ static SDL_Surface *GetBMPSurface(SDL_IOStream *src)
     }
 
     /* sanity check image size, so we don't overflow integers, etc. */
-    if ((biWidth < 0) || (biWidth > 0xFFFFFF) ||
-        (biHeight < 0) || (biHeight > 0xFFFFFF)) {
+    if ((biWidth <= 0) || (biWidth > 0xFFFFFF) ||
+        (biHeight == 0) || (biHeight > 0xFFFFFF) || (biHeight < -0xFFFFFF)) {
         SDL_SetError("Unsupported or invalid ICO dimensions");
         goto done;
     }
 
-    /* Create a RGBA surface */
-    biHeight = biHeight >> 1;
-    //printf("%d x %d\n", biWidth, biHeight);
-    surface = SDL_CreateSurface(biWidth, biHeight, SDL_PIXELFORMAT_ARGB8888);
-    if (surface == NULL) {
-        goto done;
+    /* A negative height stores the rows top-down; icon DIB heights count both
+       the color plane and the AND mask plane, so the visible image is half. */
+    top_down = (biHeight < 0);
+    if (top_down) {
+        biHeight = -biHeight;
     }
+    biHeight = biHeight >> 1;
 
     /* Load the palette, if any */
     //printf("bc %d bused %d\n", biBitCount, biClrUsed);
@@ -317,6 +329,7 @@ static SDL_Surface *GetBMPSurface(SDL_IOStream *src)
         }
         for (i = 0; i < (int) biClrUsed; ++i) {
             if (SDL_ReadIO(src, &palette[i], 4) != 4) {
+                SDL_SetError("Couldn't read ICO bitmap palette");
                 goto done;
             }
 
@@ -332,32 +345,60 @@ static SDL_Surface *GetBMPSurface(SDL_IOStream *src)
         }
     }
 
-    /* Read the surface pixels.  Note that the bmp image is upside down */
-    bits = (Uint8 *) surface->pixels + (surface->h * surface->pitch);
+    /* The color and mask planes each pad their rows out to a 4-byte boundary,
+       using their own stride, so padding never spills into the next row. */
     switch (ExpandBMP) {
     case 1:
         bmpPitch = (biWidth + 7) >> 3;
-        pad = (((bmpPitch) % 4) ? (4 - ((bmpPitch) % 4)) : 0);
         break;
     case 4:
         bmpPitch = (biWidth + 1) >> 1;
-        pad = (((bmpPitch) % 4) ? (4 - ((bmpPitch) % 4)) : 0);
         break;
     case 8:
         bmpPitch = biWidth;
-        pad = (((bmpPitch) % 4) ? (4 - ((bmpPitch) % 4)) : 0);
         break;
     case 24:
         bmpPitch = biWidth * 3;
-        pad = (((bmpPitch) % 4) ? (4 - ((bmpPitch) % 4)) : 0);
         break;
     default:
         bmpPitch = biWidth * 4;
-        pad = 0;
         break;
     }
-    while (bits > (Uint8 *) surface->pixels) {
-        bits -= surface->pitch;
+    pad = ((bmpPitch % 4) ? (4 - (bmpPitch % 4)) : 0);
+    maskPitch = (biWidth + 7) >> 3;
+    maskPad = ((maskPitch % 4) ? (4 - (maskPitch % 4)) : 0);
+
+    /* Make sure the directory entry promised enough data for every color row,
+       every mask row and the header and palette bytes that precede them. */
+    {
+        Uint32 palette_bytes = (biBitCount <= 8) ? (biClrUsed * 4) : 0;
+        Uint64 needed = (Uint64)biSize + palette_bytes +
+                        (Uint64)(bmpPitch + pad) * biHeight +
+                        (Uint64)(maskPitch + maskPad) * biHeight;
+        if (needed > image_size) {
+            SDL_SetError("Truncated ICO bitmap data");
+            goto done;
+        }
+    }
+
+    /* Create a RGBA surface */
+    //printf("%d x %d\n", biWidth, biHeight);
+    surface = SDL_CreateSurface(biWidth, biHeight, SDL_PIXELFORMAT_ARGB8888);
+    if (surface == NULL) {
+        goto done;
+    }
+
+    /* Read the surface pixels. Bottom-up DIBs store the last display row first,
+       so walk the surface backwards in that case. */
+    if (top_down) {
+        bits = (Uint8 *) surface->pixels;
+    } else {
+        bits = (Uint8 *) surface->pixels + (surface->h * surface->pitch);
+    }
+    for (i = 0; i < surface->h; ++i) {
+        if (!top_down) {
+            bits -= surface->pitch;
+        }
         switch (ExpandBMP) {
         case 1:
         case 4:
@@ -365,13 +406,14 @@ static SDL_Surface *GetBMPSurface(SDL_IOStream *src)
             {
                 Uint8 pixelvalue = 0;
                 int shift = (8 - ExpandBMP);
-                for (i = 0; i < surface->w; ++i) {
-                    if (i % (8 / ExpandBMP) == 0) {
+                for (j = 0; j < surface->w; ++j) {
+                    if (j % (8 / ExpandBMP) == 0) {
                         if (SDL_ReadIO(src, &pixelvalue, 1) != 1) {
+                            SDL_SetError("Couldn't read ICO bitmap pixels");
                             goto done;
                         }
                     }
-                    *((Uint32 *) bits + i) = (palette[pixelvalue >> shift]);
+                    *((Uint32 *) bits + j) = (palette[pixelvalue >> shift]);
                     pixelvalue <<= ExpandBMP;
                 }
             }
@@ -380,60 +422,111 @@ static SDL_Surface *GetBMPSurface(SDL_IOStream *src)
             {
                 Uint32 pixelvalue;
                 Uint8 channel;
-                for (i = 0; i < surface->w; ++i) {
+                for (j = 0; j < surface->w; ++j) {
                     pixelvalue = 0xFF000000;
-                    for (j = 0; j < 3; ++j) {
+                    for (int k = 0; k < 3; ++k) {
                         /* Load each color channel into pixel */
                         if (SDL_ReadIO(src, &channel, 1) != 1) {
+                            SDL_SetError("Couldn't read ICO bitmap pixels");
                             goto done;
                         }
-                        pixelvalue |= (channel << (j * 8));
+                        pixelvalue |= (channel << (k * 8));
                     }
-                    *((Uint32 *) bits + i) = pixelvalue;
+                    *((Uint32 *) bits + j) = pixelvalue;
                 }
             }
             break;
 
         default:
             if (SDL_ReadIO(src, bits, surface->pitch) != (size_t)surface->pitch) {
+                SDL_SetError("Couldn't read ICO bitmap pixels");
                 goto done;
+            }
+            /* Remember whether the color plane carries real per-pixel alpha. */
+            for (j = 0; j < surface->w; ++j) {
+                if (((Uint8 *) bits)[j * 4 + 3] != 0) {
+                    has_alpha = true;
+                    break;
+                }
             }
             break;
         }
         /* Skip padding bytes, ugh */
         if (pad) {
             Uint8 padbyte;
-            for (i = 0; i < pad; ++i) {
+            for (j = 0; j < pad; ++j) {
                 if (SDL_ReadIO(src, &padbyte, 1) != 1) {
+                    SDL_SetError("Couldn't read ICO bitmap padding");
                     goto done;
                 }
             }
+        }
+        if (top_down) {
+            bits += surface->pitch;
         }
     }
-    /* Read the mask pixels.  Note that the bmp image is upside down */
-    bits = (Uint8 *) surface->pixels + (surface->h * surface->pitch);
-    ExpandBMP = 1;
-    bmpPitch = (biWidth + 7) >> 3;
-    pad = (((bmpPitch) % 4) ? (4 - ((bmpPitch) % 4)) : 0);
-    while (bits > (Uint8 *) surface->pixels) {
-        Uint8 pixelvalue = 0;
-        int shift = (8 - ExpandBMP);
 
-        bits -= surface->pitch;
-        for (i = 0; i < surface->w; ++i) {
-            if (i % (8 / ExpandBMP) == 0) {
-                if (SDL_ReadIO(src, &pixelvalue, 1) != 1) {
-                    goto done;
+    /* Read the mask pixels. A 32-bit plane with real per-pixel alpha already
+       describes the full transparency outline, including soft edges, so its
+       mask is only consumed for the bounds check above. */
+    if (!(ExpandBMP == 0 && has_alpha)) {
+        if (top_down) {
+            bits = (Uint8 *) surface->pixels;
+        } else {
+            bits = (Uint8 *) surface->pixels + (surface->h * surface->pitch);
+        }
+        for (i = 0; i < surface->h; ++i) {
+            Uint8 pixelvalue = 0;
+            int shift = 7;
+
+            if (top_down) {
+                /* bits already points at the current row */
+            } else {
+                bits -= surface->pitch;
+            }
+            for (j = 0; j < surface->w; ++j) {
+                if (j % 8 == 0) {
+                    if (SDL_ReadIO(src, &pixelvalue, 1) != 1) {
+                        SDL_SetError("Couldn't read ICO bitmap mask");
+                        goto done;
+                    }
+                }
+                if (pixelvalue & (1 << shift)) {
+                    /* Masked out: drop the pixel entirely. Planes without an
+                       alpha channel keep their color values at alpha zero. */
+                    *((Uint32 *) bits + j) = 0;
+                } else if (ExpandBMP == 0) {
+                    /* The color plane had no alpha at all, so visible pixels
+                       are fully opaque and the mask alone decides visibility. */
+                    *((Uint32 *) bits + j) |= 0xFF000000;
+                }
+                --shift;
+                if (shift < 0) {
+                    shift = 7;
                 }
             }
-            *((Uint32 *) bits + i) &= ((pixelvalue >> shift) ? 0 : 0xFFFFFFFF);
-            pixelvalue <<= ExpandBMP;
+            /* Skip padding bytes, ugh */
+            if (maskPad) {
+                Uint8 padbyte;
+                for (j = 0; j < maskPad; ++j) {
+                    if (SDL_ReadIO(src, &padbyte, 1) != 1) {
+                        SDL_SetError("Couldn't read ICO bitmap mask padding");
+                        goto done;
+                    }
+                }
+            }
+            if (top_down) {
+                bits += surface->pitch;
+            }
         }
-        /* Skip padding bytes, ugh */
-        if (pad) {
+    } else {
+        /* Still consume the mask bytes so the stream position is correct, even
+           though per-pixel alpha overrides what the mask would have done. */
+        for (i = 0; i < surface->h; ++i) {
             Uint8 padbyte;
-            for (i = 0; i < pad; ++i) {
+            for (j = 0; j < maskPitch + maskPad; ++j) {
                 if (SDL_ReadIO(src, &padbyte, 1) != 1) {
+                    SDL_SetError("Couldn't read ICO bitmap mask");
                     goto done;
                 }
             }
@@ -495,7 +588,7 @@ done:
     return result;
 }
 
-static bool AddIconEntry(IconEntries *entries, Sint64 offset, int width, int height, int ncolors, int hot_x, int hot_y)
+static bool AddIconEntry(IconEntries *entries, Sint64 offset, Uint32 image_size, int width, int height, int ncolors, int hot_x, int hot_y)
 {
     int i;
 
@@ -505,6 +598,7 @@ static bool AddIconEntry(IconEntries *entries, Sint64 offset, int width, int hei
             if (ncolors > entry->ncolors) {
                 // Replace the existing entry
                 entry->offset = offset;
+                entry->image_size = image_size;
                 entry->ncolors = ncolors;
                 entry->hot_x = hot_x;
                 entry->hot_y = hot_y;
@@ -527,6 +621,7 @@ static bool AddIconEntry(IconEntries *entries, Sint64 offset, int width, int hei
 
     IconEntry *entry = &entries->entries[entries->num_entries++];
     entry->offset = offset;
+    entry->image_size = image_size;
     entry->width = width;
     entry->height = height;
     entry->ncolors = ncolors;
@@ -536,7 +631,7 @@ static bool AddIconEntry(IconEntries *entries, Sint64 offset, int width, int hei
     return true;
 }
 
-static SDL_Surface *GetIconSurface(SDL_IOStream *src, Sint64 offset, int type, int hot_x, int hot_y)
+static SDL_Surface *GetIconSurface(SDL_IOStream *src, Sint64 offset, Uint32 image_size, int type, int hot_x, int hot_y)
 {
     SDL_Surface *surface = NULL;
     Uint32 biSize;
@@ -550,7 +645,7 @@ static SDL_Surface *GetIconSurface(SDL_IOStream *src, Sint64 offset, int type, i
         goto done;
     }
     if (biSize == 40) {
-        surface = GetBMPSurface(src);
+        surface = GetBMPSurface(src, image_size);
     } else if (biSize == RIFF_FOURCC(0x89, 'P', 'N', 'G')) {
         surface = IMG_LoadPNG_IO(src);
     } else {
@@ -640,7 +735,7 @@ static SDL_Surface *LoadICOCUR_IO(SDL_IOStream *src, int type, bool closeio)
 #ifdef DEBUG_ICONDIR
         SDL_Log("%dx%d@%d - %d, hot: %d,%d", nWidth, nHeight, nColorCount, (int)dwImageOffset, nHotX, nHotY);
 #endif
-        if (!AddIconEntry(&entries, start + dwImageOffset, nWidth, nHeight, nColorCount, nHotX, nHotY)) {
+        if (!AddIconEntry(&entries, start + dwImageOffset, dwBytesInRes, nWidth, nHeight, nColorCount, nHotX, nHotY)) {
             continue;
         }
     }
@@ -653,7 +748,7 @@ static SDL_Surface *LoadICOCUR_IO(SDL_IOStream *src, int type, bool closeio)
     /* Load the icon surfaces */
     for (i = 0; i < entries.num_entries; ++i) {
         IconEntry *entry = &entries.entries[i];
-        entry->surface = GetIconSurface(src, entry->offset, type, entry->hot_x, entry->hot_y);
+        entry->surface = GetIconSurface(src, entry->offset, entry->image_size, type, entry->hot_x, entry->hot_y);
         if (!entry->surface) {
             goto done;
         }
